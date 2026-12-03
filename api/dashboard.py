@@ -67,6 +67,14 @@ def _detail_aggregate(records: list[dict]) -> dict:
         field: sum(int(row[field]) for row in records if row.get(field) is not None)
         for field in DETAIL_DISTANCE_FIELDS
     }
+    hit_record_count = sum(
+        any(row.get(field) is not None for field in DETAIL_HIT_FIELDS)
+        for row in records
+    )
+    distance_record_count = sum(
+        any(row.get(field) is not None for field in DETAIL_DISTANCE_FIELDS)
+        for row in records
+    )
     complete_records = [
         row for row in records
         if row.get("shots") is not None
@@ -141,7 +149,11 @@ def _detail_aggregate(records: list[dict]) -> dict:
         time_series.append(
             {
                 "uploaded_at": row.get("uploaded_at"),
+                "weapon_name": row.get("weapon_name"),
                 "damage": row.get("damage"),
+                "eliminations": row.get("eliminations"),
+                "support_score": row.get("support_score"),
+                "supplies_score": row.get("supplies_score"),
                 "accuracy_pct": (
                     100 * hit_count / int(shots)
                     if hit_count is not None and shots
@@ -171,6 +183,8 @@ def _detail_aggregate(records: list[dict]) -> dict:
         },
         "body_part_hits": share_rows(hit_totals),
         "distance_hits": share_rows(distance_totals),
+        "hit_record_count": hit_record_count,
+        "distance_record_count": distance_record_count,
         "weapons": weapon_totals,
         "time_series": time_series,
     }
@@ -536,20 +550,43 @@ async def get_player_detail_summary(guild_id: int):
                 record["weapons"] = []
             grouped_records[profile_id].append(record)
 
+    roster_records = [
+        record
+        for records in grouped_records.values()
+        for record in records
+    ]
+    roster_aggregate = _detail_aggregate(roster_records)
+
+    def summary_averages(aggregate: dict) -> dict:
+        result = {}
+        for field in (
+            "damage", "eliminations", "knock_outs", "support_score",
+            "supplies_score", "rescues", "assists", "health_restored",
+            "survival_time_seconds",
+        ):
+            result[f"avg_{field}"] = aggregate["averages"][field]
+            result[f"avg_{field}_count"] = aggregate["averages"][f"{field}_count"]
+        result["accuracy_pct"] = aggregate["weighted"]["accuracy_pct"]
+        result["accuracy_record_count"] = aggregate["weighted"]["complete_record_count"]
+        result["headshot_rate_pct"] = aggregate["weighted"]["headshot_rate_pct"]
+        result["headshot_record_count"] = aggregate["weighted"]["complete_record_count"]
+        result["record_count"] = aggregate["record_count"]
+        result["hit_record_count"] = aggregate["hit_record_count"]
+        result["distance_record_count"] = aggregate["distance_record_count"]
+        result["body_part_hits"] = aggregate["body_part_hits"]
+        result["distance_hits"] = aggregate["distance_hits"]
+        result["weapons"] = aggregate["weapons"]
+        return result
+
     result = []
     for profile_id, player in players.items():
         records = grouped_records[profile_id]
         aggregate = _detail_aggregate(records)
-        result.append(
-            {
-                **player,
-                "record_count": aggregate["record_count"],
-                "avg_damage": aggregate["averages"]["damage"],
-                "accuracy_pct": aggregate["weighted"]["accuracy_pct"],
-                "headshot_rate_pct": aggregate["weighted"]["headshot_rate_pct"],
-            }
-        )
-    return {"players": result}
+        result.append({**player, **summary_averages(aggregate)})
+    return {
+        "players": result,
+        "roster_average": summary_averages(roster_aggregate),
+    }
 
 
 # ── AI scouting endpoint (Gemini) ─────────────────────────────────────

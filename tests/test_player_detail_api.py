@@ -213,6 +213,170 @@ class PlayerDetailApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(players[0]["record_count"], 1)
         self.assertEqual(players[1]["record_count"], 0)
         self.assertIsNone(players[1]["avg_damage"])
+        self.assertEqual(players[0]["avg_damage_count"], 1)
+        self.assertEqual(
+            response.json()["roster_average"]["avg_damage_count"],
+            1,
+        )
+
+    async def test_summary_average_reports_non_null_sample_count(self):
+        records = [
+            detail_record(
+                record_id=1,
+                weapon_name="M416",
+                distance=(1, 1, 0, 0),
+                damage=681,
+                eliminations=4,
+                shots=10,
+                head=1,
+                body=1,
+                arms=0,
+                hands=0,
+                feet=0,
+            ),
+            detail_record(
+                record_id=2,
+                weapon_name="M416",
+                distance=(1, 1, 0, 0),
+                damage=1113,
+                eliminations=6,
+                shots=10,
+                head=1,
+                body=1,
+                arms=0,
+                hands=0,
+                feet=0,
+            ),
+            detail_record(
+                record_id=3,
+                weapon_name="AKM",
+                distance=(1, 1, 0, 0),
+                damage=None,
+                eliminations=None,
+                shots=10,
+                head=1,
+                body=1,
+                arms=0,
+                hands=0,
+                feet=0,
+            ),
+        ]
+        self.database.get_approved_player_detail_records.return_value = [
+            {
+                "roster_profile_id": 7,
+                "ign": "[HLS] Ace",
+                "uid": "123456789",
+                "role": "starter",
+                **record,
+            }
+            for record in records
+        ]
+        self.database.get_player_detail_records.return_value = {
+            "player": {
+                "roster_profile_id": 7,
+                "ign": "[HLS] Ace",
+                "uid": "123456789",
+                "role": "starter",
+            },
+            "records": records,
+        }
+
+        detail_response = await self.client.get(
+            "/players/detail",
+            params={"guild_id": 12345, "uid": "123456789"},
+        )
+        response = await self.client.get(
+            "/players/detail-summary",
+            params={"guild_id": 12345},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        detail_payload = detail_response.json()
+        payload = response.json()
+        player = payload["players"][0]
+        manual_damage_average = (681 + 1113) / 2
+        self.assertEqual(player["record_count"], 3)
+        self.assertEqual(player["avg_damage"], manual_damage_average)
+        self.assertEqual(player["avg_damage_count"], 2)
+        self.assertEqual(player["avg_eliminations"], 5)
+        self.assertEqual(player["avg_eliminations_count"], 2)
+        self.assertEqual(
+            detail_payload["aggregates"]["averages"]["damage"],
+            manual_damage_average,
+        )
+        self.assertEqual(detail_payload["aggregates"]["averages"]["damage_count"], 2)
+        self.assertEqual(payload["roster_average"]["avg_damage"], manual_damage_average)
+        self.assertEqual(payload["roster_average"]["avg_damage_count"], 2)
+
+    async def test_summary_includes_requested_average_fields_and_weighted_roster_rates(self):
+        response = await self.client.get(
+            "/players/detail-summary",
+            params={"guild_id": 12345},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        player = response.json()["players"][0]
+        for field in (
+            "avg_eliminations", "avg_knock_outs", "avg_support_score",
+            "avg_supplies_score", "avg_rescues", "avg_assists",
+            "avg_health_restored", "avg_survival_time_seconds",
+        ):
+            self.assertIn(field, player)
+            self.assertIn(f"{field}_count", player)
+        roster_average = response.json()["roster_average"]
+        self.assertAlmostEqual(roster_average["accuracy_pct"], 20.0)
+        self.assertAlmostEqual(roster_average["headshot_rate_pct"], 50.0)
+
+    async def test_roster_rates_pool_hits_and_shots_across_approved_players(self):
+        first = detail_record(
+            record_id=1,
+            weapon_name="M416",
+            distance=(1, 0, 0, 0),
+            damage=500,
+            eliminations=2,
+            shots=10,
+            head=1,
+            body=1,
+            arms=0,
+            hands=0,
+            feet=0,
+        )
+        second = detail_record(
+            record_id=2,
+            weapon_name="AKM",
+            distance=(2, 0, 0, 0),
+            damage=1000,
+            eliminations=4,
+            shots=100,
+            head=10,
+            body=40,
+            arms=0,
+            hands=0,
+            feet=0,
+        )
+        self.database.get_approved_player_detail_records.return_value = [
+            {
+                "roster_profile_id": profile_id,
+                "ign": ign,
+                "uid": uid,
+                "role": "starter",
+                **record,
+            }
+            for profile_id, ign, uid, record in (
+                (7, "Player One", "111111", first),
+                (8, "Player Two", "222222", second),
+            )
+        ]
+
+        response = await self.client.get(
+            "/players/detail-summary",
+            params={"guild_id": 12345},
+        )
+
+        roster_average = response.json()["roster_average"]
+        self.assertAlmostEqual(roster_average["accuracy_pct"], 52 / 110 * 100)
+        self.assertAlmostEqual(roster_average["headshot_rate_pct"], 11 / 52 * 100)
+        self.assertEqual(roster_average["record_count"], 2)
 
     async def test_unknown_uid_does_not_expose_detail_records(self):
         self.database.get_player_detail_records.return_value = None

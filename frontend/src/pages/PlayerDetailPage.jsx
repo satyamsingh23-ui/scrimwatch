@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react
 import { Link, useParams } from 'react-router-dom'
 import { ArrowLeft, Crosshair, Target, TrendingDown, TrendingUp } from 'lucide-react'
 import { getPlayerDetail, getPlayerDetailSummary } from '../utils/api.js'
+import BodyHitDiagram from '../components/BodyHitDiagram.jsx'
 
 const PlayerDetailedCharts = lazy(() => import('../components/PlayerDetailedCharts.jsx'))
 const GUILD_KEY = 'sw_guild_id'
@@ -30,70 +31,71 @@ function metricValue(value, unit = '') {
   return value == null ? '—' : `${pretty(value)}${unit}`
 }
 
-function BodyHitMap({ hits }) {
-  const entries = [
-    ['hits_head', 'Head'],
-    ['hits_body', 'Body'],
-    ['hits_arms_legs', 'Arms / legs'],
-    ['hits_hands', 'Hands'],
-    ['hits_feet', 'Feet'],
-  ]
-  const total = entries.reduce((sum, [key]) => sum + (Number(hits[key]?.count) || 0), 0)
-  const fillFor = key => {
-    const share = Number(hits[key]?.share_pct) || 0
-    return `rgba(34, 211, 238, ${0.12 + Math.min(share / 100, 1) * 0.78})`
-  }
-  const stroke = '#67e8f9'
-
+function BodyHitSection({ records, sample, onSampleChange, weapon, onWeaponChange }) {
+  const weapons = [...new Set(records.map(record => record.weapon_name).filter(Boolean))]
+  const weaponRecords = records.filter(record => weapon === 'all' || record.weapon_name === weapon)
+  const sampleRecords = sample === 'last5' ? weaponRecords.slice(0, 5) : weaponRecords
+  const hitRecordCount = sampleRecords.filter(record =>
+    ['hits_head', 'hits_body', 'hits_arms_legs', 'hits_hands', 'hits_feet']
+      .some(field => record[field] != null),
+  ).length
   return (
     <section className="rounded-xl border border-[#1e2235] bg-[#10121e] p-4 sm:p-5">
-      <header className="mb-4">
+      <header className="mb-3 flex flex-wrap items-start justify-between gap-3">
+        <div>
         <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-400">Hit distribution</p>
         <h2 className="mt-1 text-base font-bold text-white">Body hit map</h2>
-        <p className="mt-1 text-xs text-[#737b9e]">{total.toLocaleString()} recorded body-part hits</p>
-      </header>
-      <div className="grid items-center gap-4 sm:grid-cols-[minmax(120px,0.65fr)_1fr]">
-        <svg
-          viewBox="0 0 180 260"
-          role="img"
-          aria-label="Body hit map shaded by share of recorded hits"
-          className="mx-auto h-64 w-full max-w-[180px]"
-        >
-          <circle cx="90" cy="28" r="20" fill={fillFor('hits_head')} stroke={stroke} strokeWidth="2" />
-          <path
-            d="M66 58 Q90 48 114 58 L121 125 L112 155 L68 155 L59 125 Z"
-            fill={fillFor('hits_body')}
-            stroke={stroke}
-            strokeWidth="2"
-          />
-          <path d="M61 65 L38 121 L48 126 L73 83 Z" fill={fillFor('hits_arms_legs')} stroke={stroke} strokeWidth="2" />
-          <path d="M119 65 L142 121 L132 126 L107 83 Z" fill={fillFor('hits_arms_legs')} stroke={stroke} strokeWidth="2" />
-          <ellipse cx="42" cy="137" rx="9" ry="14" fill={fillFor('hits_hands')} stroke={stroke} strokeWidth="2" />
-          <ellipse cx="138" cy="137" rx="9" ry="14" fill={fillFor('hits_hands')} stroke={stroke} strokeWidth="2" />
-          <path d="M71 151 L68 214 L80 216 L91 163 L100 216 L112 214 L109 151 Z" fill={fillFor('hits_arms_legs')} stroke={stroke} strokeWidth="2" />
-          <ellipse cx="73" cy="235" rx="14" ry="8" fill={fillFor('hits_feet')} stroke={stroke} strokeWidth="2" />
-          <ellipse cx="107" cy="235" rx="14" ry="8" fill={fillFor('hits_feet')} stroke={stroke} strokeWidth="2" />
-        </svg>
-        <div className="grid gap-2 sm:grid-cols-2">
-          {entries.map(([key, label]) => {
-            const count = Number(hits[key]?.count) || 0
-            const share = numberOrNull(hits[key]?.share_pct)
-            return (
-              <div key={key} className="flex items-center justify-between gap-3 rounded-lg border border-[#1e2235] bg-[#0b0d17] px-3 py-2.5">
-                <span className="flex min-w-0 items-center gap-2 text-xs text-[#aeb5d2]">
-                  <i className="h-2.5 w-2.5 shrink-0 rounded-sm bg-cyan-300" style={{ opacity: 0.2 + Math.min((share || 0) / 100, 1) * 0.8 }} />
-                  {label}
-                </span>
-                <span className="shrink-0 text-right font-mono text-xs text-white">
-                  {count.toLocaleString()} <span className="text-[#737b9e]">({share == null ? '—' : `${pretty(share)}%`})</span>
-                </span>
-              </div>
-            )
-          })}
         </div>
+        <div className="flex flex-wrap gap-2">
+          <select
+            aria-label="Body diagram record window"
+            value={sample}
+            onChange={event => onSampleChange(event.target.value)}
+            className="min-h-10 rounded-lg border border-[#29304a] bg-[#0b0d17] px-2 text-xs text-[#d8deef]"
+          >
+            <option value="all">All records</option>
+            <option value="last5">Last 5</option>
+          </select>
+          <select
+            aria-label="Filter body diagram by weapon"
+            value={weapon}
+            onChange={event => onWeaponChange(event.target.value)}
+            className="min-h-10 max-w-40 rounded-lg border border-[#29304a] bg-[#0b0d17] px-2 text-xs text-[#d8deef]"
+          >
+            <option value="all">All weapons</option>
+            {weapons.map(name => <option key={name} value={name}>{name}</option>)}
+          </select>
+        </div>
+      </header>
+      {hitRecordCount < 3 && (
+        <p className="mb-2 text-right text-[10px] font-bold uppercase tracking-wide text-amber-200">Low sample · {hitRecordCount} records</p>
+      )}
+      {sampleRecords.length ? (
+        <BodyHitDiagram records={sampleRecords} />
+      ) : (
+        <p className="py-12 text-center text-xs text-[#737b9e]">No hit data for this selection.</p>
+      )}
+      <div className="mt-2 flex flex-wrap justify-center gap-x-4 gap-y-1 text-[10px] text-[#737b9e]">
+        <span><i className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-[#414657]" />0 hits</span>
+        <span><i className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-yellow-400" />under 15%</span>
+        <span><i className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-orange-400" />15–40%</span>
+        <span><i className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-orange-800" />over 40%</span>
       </div>
     </section>
   )
+}
+
+function Sparkline({ values, color = '#22d3ee' }) {
+  const numbers = values.map(Number).filter(Number.isFinite)
+  if (numbers.length < 2) return <span className="text-[10px] text-[#515a7a]">No trend</span>
+  const low = Math.min(...numbers)
+  const range = Math.max(...numbers) - low || 1
+  const points = numbers.map((value, index) => {
+    const x = 2 + index * 96 / (numbers.length - 1)
+    const y = 22 - ((value - low) / range) * 18
+    return `${x},${y}`
+  }).join(' ')
+  return <svg viewBox="0 0 100 24" aria-hidden="true" className="h-6 w-24"><polyline points={points} fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
 }
 
 function AnalysisPanel({ records, aggregates, rosterPlayers }) {
@@ -201,6 +203,9 @@ export default function PlayerDetailPage() {
   const [days, setDays] = useState('all')
   const [data, setData] = useState(null)
   const [rosterPlayers, setRosterPlayers] = useState([])
+  const [rosterAverage, setRosterAverage] = useState(null)
+  const [bodySample, setBodySample] = useState('all')
+  const [bodyWeapon, setBodyWeapon] = useState('all')
   const [loading, setLoading] = useState(Boolean(guildId))
   const [error, setError] = useState('')
 
@@ -217,9 +222,11 @@ export default function PlayerDetailPage() {
       try {
         const rosterResponse = await getPlayerDetailSummary(guildId)
         setRosterPlayers(rosterResponse.data?.players || [])
+        setRosterAverage(rosterResponse.data?.roster_average || null)
       } catch (summaryError) {
         console.error('Roster detail summary fetch failed:', summaryError)
         setRosterPlayers([])
+        setRosterAverage(null)
       }
     } catch (requestError) {
       setData(null)
@@ -246,12 +253,12 @@ export default function PlayerDetailPage() {
     [aggregates],
   )
   const kpis = [
-    ['Avg damage', aggregates?.averages.damage, '', aggregates?.averages.damage_count],
-    ['Avg eliminations', aggregates?.averages.eliminations, '', aggregates?.averages.eliminations_count],
-    ['Accuracy', aggregates?.weighted.accuracy_pct, '%', aggregates?.weighted.complete_record_count],
-    ['Headshot rate', aggregates?.weighted.headshot_rate_pct, '%', aggregates?.weighted.complete_record_count],
-    ['Avg support score', aggregates?.averages.support_score, '', aggregates?.averages.support_score_count],
-    ['Avg supplies score', aggregates?.averages.supplies_score, '', aggregates?.averages.supplies_score_count],
+    { label: 'Avg damage', value: aggregates?.averages.damage, count: aggregates?.averages.damage_count, roster: rosterAverage?.avg_damage, trend: 'damage' },
+    { label: 'Avg eliminations', value: aggregates?.averages.eliminations, count: aggregates?.averages.eliminations_count, roster: rosterAverage?.avg_eliminations, trend: 'eliminations' },
+    { label: 'Accuracy', value: aggregates?.weighted.accuracy_pct, unit: '%', count: aggregates?.weighted.complete_record_count, roster: rosterAverage?.accuracy_pct, trend: 'accuracy_pct' },
+    { label: 'Headshot rate', value: aggregates?.weighted.headshot_rate_pct, unit: '%', count: aggregates?.weighted.complete_record_count, roster: rosterAverage?.headshot_rate_pct, trend: 'headshot_rate_pct' },
+    { label: 'Avg support score', value: aggregates?.averages.support_score, count: aggregates?.averages.support_score_count, roster: rosterAverage?.avg_support_score, trend: 'support_score' },
+    { label: 'Avg supplies score', value: aggregates?.averages.supplies_score, count: aggregates?.averages.supplies_score_count, roster: rosterAverage?.avg_supplies_score, trend: 'supplies_score' },
   ]
 
   return (
@@ -309,17 +316,45 @@ export default function PlayerDetailPage() {
           </header>
 
           <section className="fluid-grid gap-3">
-            {kpis.map(([label, value, unit, count]) => (
-              <article key={label} className="rounded-xl border border-[#1e2235] bg-[#10121e] p-4">
-                <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#737b9e]">{label}</p>
-                <p className="mt-2 font-mono text-[clamp(1.25rem,3vw,1.75rem)] font-black text-cyan-200">{metricValue(value, unit)}</p>
-                <p className="mt-1 text-[10px] text-[#646c8c]">{count} records</p>
-              </article>
-            ))}
+            {kpis.map(metric => {
+              const difference = metric.value == null || metric.roster == null
+                ? null
+                : metric.value - metric.roster
+              const differencePct = difference == null || !metric.roster
+                ? null
+                : difference / Math.abs(metric.roster) * 100
+              const trend = metric.trend
+                ? series.map(item => item[metric.trend]).filter(value => value != null)
+                : []
+              return (
+                <article key={metric.label} className={`rounded-xl border border-[#1e2235] bg-[#10121e] p-4 ${metric.count < 3 ? 'opacity-75' : ''}`}>
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#737b9e]">{metric.label}</p>
+                    <Sparkline values={trend} />
+                  </div>
+                  <p className="mt-1 font-mono text-[clamp(1.25rem,3vw,1.75rem)] font-black text-cyan-200">{metricValue(metric.value, metric.unit || '')}</p>
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                    <span className="text-[#646c8c]">{metric.count} of {data.record_count} records</span>
+                    {metric.count < 3 && <span className="rounded-full bg-amber-400/10 px-2 py-0.5 font-bold text-amber-200">Low sample</span>}
+                    {difference != null && (
+                      <span className={difference >= 0 ? 'text-emerald-300' : 'text-orange-300'}>
+                        {difference >= 0 ? '▲' : '▼'} {differencePct == null ? pretty(Math.abs(difference)) : `${Math.abs(differencePct).toFixed(1)}%`} vs roster
+                      </span>
+                    )}
+                  </div>
+                </article>
+              )
+            })}
           </section>
 
           <div className="grid min-w-0 gap-4 xl:grid-cols-2">
-            <BodyHitMap hits={aggregates.body_part_hits} />
+            <BodyHitSection
+              records={records}
+              sample={bodySample}
+              onSampleChange={setBodySample}
+              weapon={bodyWeapon}
+              onWeaponChange={setBodyWeapon}
+            />
             <section className="rounded-xl border border-[#1e2235] bg-[#10121e] p-4 sm:p-5">
               <header className="mb-4">
                 <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-400">Engagements</p>
@@ -385,7 +420,12 @@ export default function PlayerDetailPage() {
           </section>
 
           <Suspense fallback={<div className="rounded-xl border border-[#1e2235] bg-[#10121e] p-8 text-center text-xs text-[#737b9e]">Loading charts…</div>}>
-            <PlayerDetailedCharts series={series} />
+            <PlayerDetailedCharts
+              series={series}
+              records={records}
+              aggregates={aggregates}
+              rosterAverage={rosterAverage}
+            />
           </Suspense>
 
           <section className="overflow-hidden rounded-xl border border-[#1e2235] bg-[#10121e]">

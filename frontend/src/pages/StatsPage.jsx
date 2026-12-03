@@ -4,6 +4,9 @@ import { getLeaderboard, getPlayerDetailSummary, getRecentStats } from '../utils
 import { fmtDateTime } from '../utils/format.js'
 
 const StatsPlayerCharts = lazy(() => import('../components/StatsPlayerCharts.jsx'))
+const PlayerCompareVisuals = lazy(() => import('../components/PlayerDetailedCharts.jsx').then(module => ({
+  default: module.PlayerCompareVisuals,
+})))
 
 const GUILD_KEY = 'sw_guild_id'
 function safeGet(k) { try { return localStorage.getItem(k) || '' } catch { return '' } }
@@ -242,7 +245,32 @@ function DetailedStatsComparison({
   sortBy,
   sortDirection,
   onSort,
+  compareMode,
+  compareUids,
+  onToggleCompare,
+  onCompareUidChange,
 }) {
+  const maxValue = Math.max(...sortedPlayers.map(player => Number(player[sortBy]) || 0), 0)
+  const sortLabel = {
+    avg_damage: 'Average damage',
+    accuracy_pct: 'Accuracy',
+    headshot_rate_pct: 'Headshot rate',
+  }[sortBy]
+  const sampleCount = (player, key) => key === 'accuracy_pct' || key === 'headshot_rate_pct'
+    ? player.accuracy_record_count || 0
+    : player[`${key}_count`] || 0
+  const displayValue = (player, key) => {
+    const value = player[key]
+    return value == null ? '—' : `${Number(value).toFixed(key.includes('pct') ? 1 : 0)}${key.includes('pct') ? '%' : ''}`
+  }
+  const sampleLabel = (player, key) => {
+    const count = sampleCount(player, key)
+    return count === player.record_count
+      ? `${count} rec`
+      : `${count} of ${player.record_count} rec`
+  }
+  const selectedPlayers = compareUids.map(uid => players.find(player => player.uid === uid)).filter(Boolean)
+
   return (
     <section className="overflow-hidden rounded-xl border border-[#1e2235] bg-[#10121e]">
       <div className="flex flex-wrap items-end justify-between gap-3 p-4 sm:px-5">
@@ -251,12 +279,54 @@ function DetailedStatsComparison({
           <h2 className="mt-1 text-lg font-bold text-white">Team comparison</h2>
           <p className="mt-1 text-[11px] text-[#737b9e]">Only approved roster players are included.</p>
         </div>
+        <button type="button" onClick={onToggleCompare} className={`min-h-11 rounded-lg border px-3 text-xs font-semibold transition ${compareMode ? 'border-cyan-300/40 bg-cyan-300/10 text-cyan-100' : 'border-[#29304a] text-[#aeb5d2] hover:border-cyan-300/30'}`}>
+          {compareMode ? 'Close player comparison' : 'Compare players'}
+        </button>
       </div>
       {players.length === 0 ? (
         <p className="px-4 pb-5 text-xs text-[#737b9e]">No detailed-stats records yet.</p>
       ) : (
-        <div className="touch-scroll">
-          <table className="w-full min-w-[720px] border-collapse text-left text-xs">
+        <>
+          {compareMode && (
+            <div className="space-y-4 border-y border-[#1e2235] bg-[#0b0d17] p-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                {[0, 1].map(index => (
+                  <label key={index} className="grid gap-1 text-[10px] font-bold uppercase tracking-wide text-[#737b9e]">
+                    Player {index + 1}
+                    <select value={compareUids[index] || ''} onChange={event => onCompareUidChange(index, event.target.value)} className="min-h-11 rounded-lg border border-[#29304a] bg-[#10121e] px-3 text-xs normal-case tracking-normal text-[#d8deef]">
+                      <option value="">Select a player</option>
+                      {players.map(player => <option key={player.uid} value={player.uid} disabled={compareUids.some((uid, itemIndex) => itemIndex !== index && uid === player.uid)}>{player.ign} · {player.uid}</option>)}
+                    </select>
+                  </label>
+                ))}
+              </div>
+              {selectedPlayers.length === 2 ? (
+                <Suspense fallback={<p className="py-6 text-center text-xs text-[#737b9e]">Loading comparison charts…</p>}>
+                  <PlayerCompareVisuals players={selectedPlayers} />
+                </Suspense>
+              ) : <p className="text-xs text-[#737b9e]">Choose two approved players to compare their radar, hit distribution, and average stats.</p>}
+            </div>
+          )}
+          <div className="space-y-2 border-b border-[#1e2235] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-[#737b9e]">Ranked by {sortLabel}</p>
+              <p className="text-[10px] text-[#737b9e]">Bars scale to the current leader</p>
+            </div>
+            {sortedPlayers.map((player, index) => {
+              const value = Number(player[sortBy]) || 0
+              const width = maxValue ? Math.max(value / maxValue * 100, 1) : 0
+              return (
+                <div key={player.uid} className="grid grid-cols-[1.5rem_minmax(4rem,9rem)_minmax(4rem,1fr)_auto] items-center gap-2 text-[10px] sm:gap-3">
+                  <span className="font-mono text-[#737b9e]">{index + 1}.</span>
+                  <Link to={`/players/${encodeURIComponent(player.uid)}`} className="truncate font-semibold text-[#d8deef] hover:text-cyan-200">{player.ign}</Link>
+                  <div className="h-2 overflow-hidden rounded-full bg-[#20243a]"><div className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-cyan-200" style={{ width: `${width}%` }} /></div>
+                  <span className="whitespace-nowrap font-mono text-cyan-100">{displayValue(player, sortBy)} <span className="text-[#737b9e]">({sampleLabel(player, sortBy)})</span></span>
+                </div>
+              )
+            })}
+          </div>
+          <div className="touch-scroll">
+            <table className="w-full min-w-[720px] border-collapse text-left text-xs">
             <thead className="border-y border-[#1e2235] bg-[#0b0d17] text-[10px] uppercase tracking-wider text-[#737b9e]">
               <tr>
                 <th className="px-4 py-3">Player</th>
@@ -292,14 +362,14 @@ function DetailedStatsComparison({
                     </p>
                   </td>
                   {[
-                    player.avg_damage,
-                    player.accuracy_pct,
-                    player.headshot_rate_pct,
-                  ].map((value, index) => (
-                    <td key={index} className="px-4 py-3 font-mono text-[#c8cde8]">
-                      {value == null ? '—' : `${Number(value).toFixed(index ? 1 : 0)}${index ? '%' : ''}`}
+                    ['avg_damage', player.avg_damage, player.avg_damage_count],
+                    ['accuracy_pct', player.accuracy_pct, player.accuracy_record_count],
+                    ['headshot_rate_pct', player.headshot_rate_pct, player.headshot_record_count],
+                  ].map(([key, value, count]) => (
+                    <td key={key} className="px-4 py-3 font-mono text-[#c8cde8]">
+                      {value == null ? '—' : `${Number(value).toFixed(key.includes('pct') ? 1 : 0)}${key.includes('pct') ? '%' : ''}`}
                       <span className="ml-2 whitespace-nowrap text-[10px] text-[#737b9e]">
-                        ({player.record_count} rec)
+                        ({(count || 0) === player.record_count ? `${count || 0} rec` : `${count || 0} of ${player.record_count} rec`})
                       </span>
                     </td>
                   ))}
@@ -308,6 +378,7 @@ function DetailedStatsComparison({
             </tbody>
           </table>
         </div>
+        </>
       )}
     </section>
   )
@@ -333,6 +404,8 @@ export default function StatsPage() {
   const [detailCompare, setDetailCompare] = useState([])
   const [compareSort, setCompareSort] = useState('avg_damage')
   const [compareSortDirection, setCompareSortDirection] = useState('desc')
+  const [compareMode, setCompareMode] = useState(false)
+  const [compareUids, setCompareUids] = useState([])
 
   const fetchData = useCallback(async (gid, d, showAll = false) => {
     if (!gid) return
@@ -533,6 +606,19 @@ export default function StatsPage() {
       setCompareSortDirection('desc')
     }
   }
+  function togglePlayerCompare() {
+    if (!compareMode && compareUids.length < 2) {
+      setCompareUids(sortedDetailCompare.slice(0, 2).map(player => player.uid))
+    }
+    setCompareMode(value => !value)
+  }
+  function updateCompareUid(index, uid) {
+    setCompareUids(current => {
+      const next = [...current]
+      next[index] = uid
+      return next
+    })
+  }
   const modalPlayer = modal
     ? playerCards.find(player => player.player_name === modal.player_name) || modal
     : null
@@ -692,6 +778,10 @@ export default function StatsPage() {
                   sortBy={compareSort}
                   sortDirection={compareSortDirection}
                   onSort={sortDetailCompare}
+                  compareMode={compareMode}
+                  compareUids={compareUids}
+                  onToggleCompare={togglePlayerCompare}
+                  onCompareUidChange={updateCompareUid}
                 />
               </div>
             ) : (
@@ -836,6 +926,10 @@ export default function StatsPage() {
                   sortBy={compareSort}
                   sortDirection={compareSortDirection}
                   onSort={sortDetailCompare}
+                  compareMode={compareMode}
+                  compareUids={compareUids}
+                  onToggleCompare={togglePlayerCompare}
+                  onCompareUidChange={updateCompareUid}
                 />
               </div>
             )
