@@ -531,24 +531,24 @@ async def get_player_detail_summary(guild_id: int):
     if not 1 <= guild_id <= 9_223_372_036_854_775_807:
         raise HTTPException(400, "guild_id must be a positive 64-bit integer")
     rows = db.get_approved_player_detail_records(guild_id)
-    players: dict[int, dict] = {}
-    grouped_records: dict[int, list[dict]] = {}
+    players: dict[str, dict] = {}
+    grouped_records: dict[str, list[dict]] = {}
     for row in rows:
-        profile_id = row["roster_profile_id"]
-        if profile_id not in players:
-            players[profile_id] = {
+        uid = row["uid"]
+        if uid not in players:
+            players[uid] = {
                 "ign": row["ign"],
-                "uid": row["uid"],
+                "uid": uid,
                 "role": row["role"],
             }
-            grouped_records[profile_id] = []
+            grouped_records[uid] = []
         if row.get("id") is not None:
             record = dict(row)
             try:
                 record["weapons"] = json.loads(record.get("weapons") or "[]")
             except (TypeError, json.JSONDecodeError):
                 record["weapons"] = []
-            grouped_records[profile_id].append(record)
+            grouped_records[uid].append(record)
 
     roster_records = [
         record
@@ -579,8 +579,8 @@ async def get_player_detail_summary(guild_id: int):
         return result
 
     result = []
-    for profile_id, player in players.items():
-        records = grouped_records[profile_id]
+    for uid, player in players.items():
+        records = grouped_records[uid]
         aggregate = _detail_aggregate(records)
         result.append({**player, **summary_averages(aggregate)})
     return {

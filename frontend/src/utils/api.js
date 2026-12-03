@@ -21,14 +21,15 @@ export const getMatchExplorer = (guildId, params = {}) => api.get('/matches/expl
 export const getPlayerDetail = (guildId, uid, days = 'all') => api.get('/players/detail', {
   params: { guild_id: guildId, uid, days },
 })
-export const getPlayerDetailSummary = guildId => api.get('/players/detail-summary', {
+export const getPlayerDetailSummary = (guildId, signal) => api.get('/players/detail-summary', {
   params: { guild_id: guildId },
+  signal,
 })
 export const getLogs        = (lines = 150) => api.get(`/logs?lines=${lines}`)
 
 // Stats endpoints
-export const getLeaderboard   = (guildId, days = 7, rosterOnly = true) => api.get(`/stats/${guildId}/leaderboard`, { params: { days, roster_only: rosterOnly } })
-export const getRecentStats   = (guildId, limit = 20, rosterOnly = true) => api.get(`/stats/${guildId}/recent`, { params: { limit, roster_only: rosterOnly } })
+export const getLeaderboard   = (guildId, days = 7, rosterOnly = true, signal) => api.get(`/stats/${guildId}/leaderboard`, { params: { days, roster_only: rosterOnly }, signal })
+export const getRecentStats   = (guildId, limit = 20, rosterOnly = true, signal) => api.get(`/stats/${guildId}/recent`, { params: { limit, roster_only: rosterOnly }, signal })
 export const getStatsSummary  = (guildId, rosterOnly = true) => api.get(`/stats/${guildId}/summary`, { params: { roster_only: rosterOnly } })
 export const getPlayerHistory = (guildId, player, days=30) => api.get(`/stats/${guildId}/leaderboard?days=${days}`)
 

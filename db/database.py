@@ -604,16 +604,17 @@ class Database:
             if days is not None
             else None
         )
-        profile = self._db.execute(
+        profiles = self._db.execute(
             """
             SELECT id AS roster_profile_id, approved_ign AS ign,
                    approved_uid AS uid, approved_role AS role
             FROM roster_profiles
             WHERE guild_id=? AND approved_uid=?
+            ORDER BY datetime(updated_at) DESC, id DESC
             """,
             (guild_id, uid),
-        ).fetchone()
-        if profile is None:
+        ).fetchall()
+        if not profiles:
             return None
 
         rows = self._db.execute(
@@ -628,11 +629,14 @@ class Database:
                    health_restored, rescues, assists, supplies_score,
                    total_supplies, advanced_supplies, weapons
             FROM player_detail_stats
-            WHERE guild_id=? AND roster_profile_id=?
+            WHERE guild_id=? AND roster_profile_id IN (
+                SELECT id FROM roster_profiles
+                WHERE guild_id=? AND approved_uid=?
+            )
               AND (? IS NULL OR datetime(uploaded_at) >= datetime(?))
             ORDER BY datetime(uploaded_at) DESC, id DESC
             """,
-            (guild_id, profile["roster_profile_id"], since, since),
+            (guild_id, guild_id, uid, since, since),
         ).fetchall()
         records = []
         for row in rows:
@@ -642,7 +646,7 @@ class Database:
             except (TypeError, json.JSONDecodeError):
                 record["weapons"] = []
             records.append(record)
-        return {"player": dict(profile), "records": records}
+        return {"player": dict(profiles[0]), "records": records}
 
     def get_approved_player_detail_records(self, guild_id: int) -> list[dict]:
         rows = self._db.execute(

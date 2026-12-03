@@ -413,3 +413,69 @@ class PlayerDetailDatabaseRosterTest(unittest.TestCase):
                 self.assertEqual(pending["status"], "pending")
             finally:
                 database.close()
+
+
+class PlayerDetailDuplicateUidIntegrationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_same_uid_records_across_roster_profiles_are_aggregated(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database = Database(str(Path(temp_dir) / "duplicate-uid.db"))
+            database.connect()
+            try:
+                profiles = []
+                for discord_id, ign in ((11, "Player One"), (22, "Player One Alt")):
+                    database.submit_roster_profile(
+                        guild_id=98765,
+                        discord_user_id=discord_id,
+                        discord_display_name=ign,
+                        uid="5805328473",
+                        ign=ign,
+                    )
+                    database.review_roster_profile(98765, discord_id, "approved")
+                    profiles.append(database.get_roster_profile(98765, discord_id))
+
+                for index, (profile, damage) in enumerate(zip(
+                    (profiles[0], profiles[0], profiles[1]),
+                    (931.9, 681.0, 1078.9),
+                )):
+                    database.save_player_detail_stat({
+                        "guild_id": 98765,
+                        "roster_profile_id": profile["id"],
+                        "image_hash": f"damage-{index}",
+                        "uploaded_by": 123,
+                        "weapon_name": "M416",
+                        "damage": damage,
+                    })
+
+                with patch.object(dashboard, "db", database):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=dashboard.app),
+                        base_url="http://test",
+                    ) as client:
+                        detail_response = await client.get(
+                            "/players/detail",
+                            params={"guild_id": 98765, "uid": "5805328473"},
+                        )
+                        summary_response = await client.get(
+                            "/players/detail-summary",
+                            params={"guild_id": 98765},
+                        )
+
+                self.assertEqual(detail_response.status_code, 200)
+                self.assertEqual(summary_response.status_code, 200)
+                detail = detail_response.json()
+                summary = summary_response.json()
+                self.assertEqual(detail["record_count"], 3)
+                self.assertAlmostEqual(
+                    detail["aggregates"]["averages"]["damage"],
+                    897.2666666667,
+                )
+                self.assertEqual(
+                    detail["aggregates"]["averages"]["damage_count"],
+                    3,
+                )
+                self.assertEqual(len(summary["players"]), 1)
+                self.assertEqual(summary["players"][0]["record_count"], 3)
+                self.assertAlmostEqual(summary["players"][0]["avg_damage"], 897.2666666667)
+                self.assertEqual(summary["players"][0]["avg_damage_count"], 3)
+            finally:
+                database.close()

@@ -14,6 +14,30 @@ function safeSet(k, v) { try { localStorage.setItem(k, v) } catch {} }
 function safeJSON(k, fb) { try { return JSON.parse(localStorage.getItem(k) || 'null') ?? fb } catch { return fb } }
 
 const aliasesKey = gid => `sw_aliases_${gid}`   // shared with TeamPerformancePage
+const detailSummaryRequests = new Map()
+
+function trackStatsPageRequest(name) {
+  if (!import.meta.env.DEV || typeof window === 'undefined') return
+  const counts = window.__scrimwatchStatsRequestCounts || {}
+  counts[name] = (counts[name] || 0) + 1
+  window.__scrimwatchStatsRequestCounts = counts
+  console.debug(`[StatsPage] ${name} request #${counts[name]}`)
+}
+
+function getDetailSummaryOnce(guildId) {
+  if (!detailSummaryRequests.has(guildId)) {
+    trackStatsPageRequest('detail-summary')
+    const request = getPlayerDetailSummary(guildId)
+    detailSummaryRequests.set(guildId, request)
+    const removeRequest = () => {
+      if (detailSummaryRequests.get(guildId) === request) {
+        detailSummaryRequests.delete(guildId)
+      }
+    }
+    request.then(removeRequest, removeRequest)
+  }
+  return detailSummaryRequests.get(guildId)
+}
 
 function levenshtein(a, b) {
   a = a.toLowerCase(); b = b.toLowerCase()
@@ -249,6 +273,7 @@ function DetailedStatsComparison({
   compareUids,
   onToggleCompare,
   onCompareUidChange,
+  error,
 }) {
   const maxValue = Math.max(...sortedPlayers.map(player => Number(player[sortBy]) || 0), 0)
   const sortLabel = {
@@ -256,9 +281,15 @@ function DetailedStatsComparison({
     accuracy_pct: 'Accuracy',
     headshot_rate_pct: 'Headshot rate',
   }[sortBy]
-  const sampleCount = (player, key) => key === 'accuracy_pct' || key === 'headshot_rate_pct'
-    ? player.accuracy_record_count || 0
-    : player[`${key}_count`] || 0
+  const sampleCount = (player, key) => {
+    const reported = key === 'accuracy_pct' || key === 'headshot_rate_pct'
+      ? player.accuracy_record_count
+      : player[`${key}_count`]
+    if (reported == null || (reported === 0 && player[key] != null)) {
+      return player[key] == null ? 0 : player.record_count || 0
+    }
+    return reported
+  }
   const displayValue = (player, key) => {
     const value = player[key]
     return value == null ? '—' : `${Number(value).toFixed(key.includes('pct') ? 1 : 0)}${key.includes('pct') ? '%' : ''}`
@@ -283,7 +314,12 @@ function DetailedStatsComparison({
           {compareMode ? 'Close player comparison' : 'Compare players'}
         </button>
       </div>
-      {players.length === 0 ? (
+      {error && (
+        <p role="alert" className="mx-4 mb-4 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          Unable to load detailed player comparison. {error}
+        </p>
+      )}
+      {players.length === 0 ? error ? null : (
         <p className="px-4 pb-5 text-xs text-[#737b9e]">No detailed-stats records yet.</p>
       ) : (
         <>
@@ -362,17 +398,20 @@ function DetailedStatsComparison({
                     </p>
                   </td>
                   {[
-                    ['avg_damage', player.avg_damage, player.avg_damage_count],
-                    ['accuracy_pct', player.accuracy_pct, player.accuracy_record_count],
-                    ['headshot_rate_pct', player.headshot_rate_pct, player.headshot_record_count],
-                  ].map(([key, value, count]) => (
+                    ['avg_damage', player.avg_damage],
+                    ['accuracy_pct', player.accuracy_pct],
+                    ['headshot_rate_pct', player.headshot_rate_pct],
+                  ].map(([key, value]) => {
+                    const count = sampleCount(player, key)
+                    return (
                     <td key={key} className="px-4 py-3 font-mono text-[#c8cde8]">
                       {value == null ? '—' : `${Number(value).toFixed(key.includes('pct') ? 1 : 0)}${key.includes('pct') ? '%' : ''}`}
                       <span className="ml-2 whitespace-nowrap text-[10px] text-[#737b9e]">
-                        ({(count || 0) === player.record_count ? `${count || 0} rec` : `${count || 0} of ${player.record_count} rec`})
+                        ({count === player.record_count ? `${count} rec` : `${count} of ${player.record_count} rec`})
                       </span>
                     </td>
-                  ))}
+                    )
+                  })}
                 </tr>
               ))}
             </tbody>
@@ -395,56 +434,107 @@ export default function StatsPage() {
   const [sortBy,      setSortBy]      = useState('rating')
   const [leaderboard, setLeaderboard] = useState([])
   const [recent,      setRecent]      = useState([])
-  const [loading,     setLoading]     = useState(false)
+  const [hasLoadedStats, setHasLoadedStats] = useState(false)
+  const [updating,     setUpdating]   = useState(false)
   const [error,       setError]       = useState('')
   const [search,      setSearch]      = useState('')
   const [modal,       setModal]       = useState(null)   // selected player row
   const [aliases,     setAliases]     = useState(() => safeJSON(aliasesKey(safeGet(GUILD_KEY)), {}))
   const [fuzzyQ,      setFuzzyQ]      = useState([])
   const [detailCompare, setDetailCompare] = useState([])
+  const [detailCompareError, setDetailCompareError] = useState('')
   const [compareSort, setCompareSort] = useState('avg_damage')
   const [compareSortDirection, setCompareSortDirection] = useState('desc')
   const [compareMode, setCompareMode] = useState(false)
   const [compareUids, setCompareUids] = useState([])
+  const statsRequestRef = useRef(null)
+  const activeStatsKeyRef = useRef('')
+  const lastSuccessfulStatsKeyRef = useRef('')
 
   const fetchData = useCallback(async (gid, d, showAll = false) => {
     if (!gid) return
-    setLoading(true)
-    setError('')
-    try {
-      const [lbRes, recRes] = await Promise.all([
-        getLeaderboard(gid, d, !showAll),
-        getRecentStats(gid, 50, !showAll),
-      ])
-      setLeaderboard(lbRes?.data?.players || [])
-      setRecent(recRes?.data?.records   || [])
-    } catch (e) {
+    const requestKey = `${gid}|${d}|${showAll}`
+    if (statsRequestRef.current?.key === requestKey) {
+      return statsRequestRef.current.promise
+    }
+    statsRequestRef.current?.controller.abort()
+    const controller = new AbortController()
+    const request = { key: requestKey, controller, promise: null }
+    statsRequestRef.current = request
+    setUpdating(true)
+    trackStatsPageRequest('leaderboard')
+    trackStatsPageRequest('recent')
+    request.promise = Promise.all([
+      getLeaderboard(gid, d, !showAll, controller.signal),
+      getRecentStats(gid, 50, !showAll, controller.signal),
+    ]).then(([lbRes, recRes]) => {
+      if (controller.signal.aborted || activeStatsKeyRef.current !== requestKey) return
+      const nextLeaderboard = lbRes?.data?.players || []
+      const nextRecent = recRes?.data?.records || []
+      const sameQuery = lastSuccessfulStatsKeyRef.current === requestKey
+
+      setLeaderboard(current => (
+        sameQuery && current.length && nextLeaderboard.length === 0
+          ? current
+          : nextLeaderboard
+      ))
+      setRecent(current => (
+        sameQuery && current.length && nextRecent.length === 0
+          ? current
+          : nextRecent
+      ))
+      lastSuccessfulStatsKeyRef.current = requestKey
+      setError('')
+      setHasLoadedStats(true)
+    }).catch(e => {
+      if (controller.signal.aborted || activeStatsKeyRef.current !== requestKey) return
       console.error('Stats fetch failed:', e)
       setError(e.response?.data?.detail || e.message || 'Unable to load player stats.')
-    } finally {
-      setLoading(false)
-    }
+      setHasLoadedStats(true)
+    }).finally(() => {
+      if (statsRequestRef.current === request) {
+        statsRequestRef.current = null
+        setUpdating(false)
+      }
+    })
+    return request.promise
   }, [])
 
   useEffect(() => {
+    const requestKey = `${guildId}|${days}|${showAllPlayers}`
+    activeStatsKeyRef.current = requestKey
     fetchData(guildId, days, showAllPlayers)
-    const t = setInterval(() => fetchData(guildId, days, showAllPlayers), 15000)
-    return () => clearInterval(t)
+    const t = setInterval(() => {
+      if (
+        document.visibilityState === 'visible'
+        && !statsRequestRef.current
+      ) {
+        fetchData(guildId, days, showAllPlayers)
+      }
+    }, 30000)
+    return () => {
+      clearInterval(t)
+      if (activeStatsKeyRef.current === requestKey) {
+        activeStatsKeyRef.current = ''
+      }
+    }
   }, [guildId, days, showAllPlayers, fetchData])
 
   useEffect(() => {
     let active = true
     if (!guildId) {
-      setDetailCompare([])
       return () => { active = false }
     }
-    getPlayerDetailSummary(guildId)
+    setDetailCompareError('')
+    getDetailSummaryOnce(guildId)
       .then(response => {
         if (active) setDetailCompare(response.data?.players || [])
       })
       .catch(error => {
         console.error('Detailed player comparison fetch failed:', error)
-        if (active) setDetailCompare([])
+        if (active) {
+          setDetailCompareError(error.response?.data?.detail || error.message || 'Unable to load detailed player comparison.')
+        }
       })
     return () => { active = false }
   }, [guildId])
@@ -659,8 +749,14 @@ export default function StatsPage() {
           </label>
           <button type="button" onClick={apply} disabled={!inputId.trim()}
             className="min-h-11 rounded-lg bg-cyan-400 px-4 py-2.5 text-sm font-bold text-[#071016] transition hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-50">Load server</button>
-          <button type="button" onClick={() => fetchData(guildId, days, showAllPlayers)} disabled={!guildId || loading}
+          <button type="button" onClick={() => fetchData(guildId, days, showAllPlayers)} disabled={!guildId || updating}
             className="rounded-lg border border-[#29304a] px-4 py-2.5 text-sm font-semibold text-[#aeb5d2] hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-50">Refresh</button>
+          {updating && hasLoadedStats && (
+            <span role="status" className="inline-flex items-center gap-2 text-[10px] font-mono text-cyan-200">
+              <i className="h-2 w-2 animate-pulse rounded-full bg-cyan-300" />
+              Updating…
+            </span>
+          )}
         </div>
       </header>
 
@@ -675,7 +771,7 @@ export default function StatsPage() {
           </div>
         </div>
 
-      ) : loading && !leaderboard.length ? (
+      ) : updating && !hasLoadedStats ? (
         <div className="rounded-xl border border-[#1e2235] bg-[#10121e] px-4 py-12 text-center">
           <div className="mx-auto h-6 w-6 animate-spin rounded-full border-2 border-cyan-400/25 border-t-cyan-400" />
           <p className="mt-3 font-mono text-xs text-[#7f86a8]">Loading player stats…</p>
@@ -782,6 +878,7 @@ export default function StatsPage() {
                   compareUids={compareUids}
                   onToggleCompare={togglePlayerCompare}
                   onCompareUidChange={updateCompareUid}
+                  error={detailCompareError}
                 />
               </div>
             ) : (
@@ -930,6 +1027,7 @@ export default function StatsPage() {
                   compareUids={compareUids}
                   onToggleCompare={togglePlayerCompare}
                   onCompareUidChange={updateCompareUid}
+                  error={detailCompareError}
                 />
               </div>
             )
