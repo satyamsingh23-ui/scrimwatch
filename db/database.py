@@ -158,6 +158,53 @@ CREATE TABLE IF NOT EXISTS roster_profiles (
     UNIQUE (guild_id, discord_user_id)
 );
 
+CREATE TABLE IF NOT EXISTS player_channel_links (
+    guild_id          INTEGER NOT NULL,
+    channel_id        INTEGER NOT NULL,
+    roster_profile_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, channel_id),
+    UNIQUE (guild_id, roster_profile_id)
+);
+
+CREATE TABLE IF NOT EXISTS player_detail_stats (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id                 INTEGER NOT NULL,
+    roster_profile_id        INTEGER NOT NULL,
+    image_hash               TEXT NOT NULL,
+    uploaded_at              TEXT NOT NULL DEFAULT (datetime('now')),
+    uploaded_by              INTEGER NOT NULL,
+    battle_rating            REAL,
+    weapon_name              TEXT,
+    weapon_time_seconds      REAL,
+    damage                   INTEGER,
+    eliminations             INTEGER,
+    knock_outs               INTEGER,
+    accuracy_pct             REAL,
+    headshot_rate_pct        REAL,
+    shots                    INTEGER,
+    hits_head                INTEGER,
+    hits_body                INTEGER,
+    hits_arms_legs           INTEGER,
+    hits_hands               INTEGER,
+    hits_feet                INTEGER,
+    dist_0_30                INTEGER,
+    dist_30_80               INTEGER,
+    dist_80_120              INTEGER,
+    dist_120_1000            INTEGER,
+    survived_score           REAL,
+    travel_km                REAL,
+    survival_time_seconds    INTEGER,
+    support_score            REAL,
+    health_restored          INTEGER,
+    rescues                  INTEGER,
+    assists                  INTEGER,
+    supplies_score           REAL,
+    total_supplies           INTEGER,
+    advanced_supplies        INTEGER,
+    weapons                  TEXT NOT NULL DEFAULT '[]',
+    UNIQUE (guild_id, image_hash)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -398,6 +445,153 @@ class Database:
             (guild_id,),
         ).fetchall()
         return {row["channel_id"] for row in rows}
+
+    def get_approved_roster_profile_by_uid(
+        self,
+        guild_id: int,
+        uid: str,
+    ) -> dict | None:
+        row = self._db.execute(
+            """
+            SELECT id AS roster_profile_id, guild_id, discord_user_id,
+                   approved_uid AS uid, approved_ign AS ign,
+                   approved_team_tag AS team_tag, approved_role AS role
+            FROM roster_profiles
+            WHERE guild_id=? AND approved_uid=?
+            """,
+            (guild_id, uid),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_player_channel_link(
+        self,
+        guild_id: int,
+        channel_id: int,
+    ) -> dict | None:
+        row = self._db.execute(
+            """
+            SELECT link.guild_id, link.channel_id, link.roster_profile_id,
+                   roster.discord_user_id, roster.approved_uid AS uid,
+                   roster.approved_ign AS ign
+            FROM player_channel_links AS link
+            JOIN roster_profiles AS roster
+              ON roster.id=link.roster_profile_id
+             AND roster.guild_id=link.guild_id
+             AND roster.approved_uid IS NOT NULL
+            WHERE link.guild_id=? AND link.channel_id=?
+            """,
+            (guild_id, channel_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_player_channel_for_profile(
+        self,
+        guild_id: int,
+        roster_profile_id: int,
+    ) -> dict | None:
+        row = self._db.execute(
+            """
+            SELECT link.guild_id, link.channel_id, link.roster_profile_id,
+                   roster.approved_uid AS uid, roster.approved_ign AS ign
+            FROM player_channel_links AS link
+            JOIN roster_profiles AS roster
+              ON roster.id=link.roster_profile_id
+             AND roster.guild_id=link.guild_id
+            WHERE link.guild_id=? AND link.roster_profile_id=?
+            """,
+            (guild_id, roster_profile_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_player_channel_links(self, guild_id: int) -> list[dict]:
+        rows = self._db.execute(
+            """
+            SELECT link.guild_id, link.channel_id, link.roster_profile_id,
+                   roster.discord_user_id, roster.approved_uid AS uid,
+                   roster.approved_ign AS ign
+            FROM player_channel_links AS link
+            JOIN roster_profiles AS roster
+              ON roster.id=link.roster_profile_id
+             AND roster.guild_id=link.guild_id
+             AND roster.approved_uid IS NOT NULL
+            WHERE link.guild_id=?
+            ORDER BY upper(roster.approved_ign)
+            """,
+            (guild_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def set_player_channel_link(
+        self,
+        guild_id: int,
+        channel_id: int,
+        roster_profile_id: int,
+    ) -> None:
+        with self._db:
+            self._db.execute(
+                """
+                DELETE FROM player_channel_links
+                WHERE guild_id=? AND roster_profile_id=? AND channel_id!=?
+                """,
+                (guild_id, roster_profile_id, channel_id),
+            )
+            self._db.execute(
+                """
+                INSERT INTO player_channel_links
+                    (guild_id, channel_id, roster_profile_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                    roster_profile_id=excluded.roster_profile_id
+                """,
+                (guild_id, channel_id, roster_profile_id),
+            )
+
+    def remove_player_channel_link(self, guild_id: int, channel_id: int) -> bool:
+        cursor = self._db.execute(
+            "DELETE FROM player_channel_links WHERE guild_id=? AND channel_id=?",
+            (guild_id, channel_id),
+        )
+        self._db.commit()
+        return cursor.rowcount > 0
+
+    def is_player_detail_duplicate(self, guild_id: int, image_hash: str) -> bool:
+        row = self._db.execute(
+            "SELECT 1 FROM player_detail_stats WHERE guild_id=? AND image_hash=?",
+            (guild_id, image_hash),
+        ).fetchone()
+        return row is not None
+
+    def save_player_detail_stat(self, record: dict) -> int:
+        fields = (
+            "battle_rating", "weapon_name", "weapon_time_seconds", "damage",
+            "eliminations", "knock_outs", "accuracy_pct", "headshot_rate_pct",
+            "shots", "hits_head", "hits_body", "hits_arms_legs", "hits_hands",
+            "hits_feet", "dist_0_30", "dist_30_80", "dist_80_120",
+            "dist_120_1000", "survived_score", "travel_km",
+            "survival_time_seconds", "support_score", "health_restored",
+            "rescues", "assists", "supplies_score", "total_supplies",
+            "advanced_supplies",
+        )
+        columns = (
+            "guild_id", "roster_profile_id", "image_hash", "uploaded_by",
+            *fields, "weapons",
+        )
+        values = [
+            record["guild_id"],
+            record["roster_profile_id"],
+            record["image_hash"],
+            record["uploaded_by"],
+            *(record.get(field) for field in fields),
+            json.dumps(record.get("weapons") or []),
+        ]
+        placeholders = ", ".join("?" for _ in columns)
+        cursor = self._db.execute(
+            f"INSERT INTO player_detail_stats ({', '.join(columns)}) "
+            f"VALUES ({placeholders})",
+            values,
+        )
+        self._db.commit()
+        return cursor.lastrowid
 
     def submit_roster_profile(
         self,

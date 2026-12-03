@@ -18,6 +18,7 @@ import asyncio
 import difflib
 import os
 import re
+import sqlite3
 import unicodedata
 from datetime import datetime
 
@@ -36,8 +37,10 @@ from utils.image_preprocessing import preprocess, hash_image
 from utils.roster import extract_team_tag
 from services.ocr_service import ocr_service
 from services.vision_parser import (
+    parse_detailed_stats_vision,
     parse_profile_screenshot_vision,
     parse_screenshot_vision as parse_screenshot,
+    validate_detailed_stats_record,
 )
 
 log = get_logger("discord_bot")
@@ -216,6 +219,29 @@ async def on_message(message: discord.Message) -> None:
     channel_name = getattr(message.channel, "name", "unknown")
     guild_name  = message.guild.name
     content     = message.content
+
+    # ── Detailed stats linked to a single approved roster player ───────
+    player_channel_link = db.get_player_channel_link(guild_id, channel_id)
+    if player_channel_link and message.attachments:
+        image_attachments = [
+            attachment
+            for attachment in message.attachments
+            if (
+                (getattr(attachment, "content_type", "") or "").lower().startswith("image/")
+                or (attachment.filename or "").lower().endswith(
+                    (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+                )
+            )
+        ]
+        if image_attachments:
+            for attachment in image_attachments:
+                await _handle_detailed_stats_screenshot(
+                    message,
+                    attachment,
+                    player_channel_link,
+                )
+            await bot.process_commands(message)
+            return
 
     # ── 0. Roster profile screenshot registration ────────────────────────
     if gs.is_roster_channel(channel_id) and message.attachments:
@@ -778,6 +804,357 @@ def _build_roster_pending_embed(profile: dict) -> discord.Embed:
     return embed
 
 
+def _detail_value(record: dict, key: str, suffix: str = "") -> str:
+    value = record.get(key)
+    if value is None:
+        return "—"
+    return f"{value}{suffix}"
+
+
+def _build_detailed_stats_embed(record: dict) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"Detailed Statistics · {record['player_ign']}",
+        description=(
+            f"Roster player: <@{record['player_discord_user_id']}>\n"
+            f"Weapon: **{record.get('weapon_name') or '—'}** · "
+            f"Weapon time: `{_detail_value(record, 'weapon_time_seconds', ' sec')}`"
+        ),
+        color=discord.Color.teal(),
+        timestamp=datetime.utcnow(),
+    )
+    embed.add_field(
+        name="Combat",
+        value=(
+            f"Battle rating: `{_detail_value(record, 'battle_rating')}`\n"
+            f"Damage: `{_detail_value(record, 'damage')}`\n"
+            f"Eliminations: `{_detail_value(record, 'eliminations')}`\n"
+            f"Knock outs: `{_detail_value(record, 'knock_outs')}`"
+        ),
+        inline=True,
+    )
+    embed.add_field(
+        name="Accuracy",
+        value=(
+            f"Accuracy: `{_detail_value(record, 'accuracy_pct', '%')}`\n"
+            f"Headshot rate: `{_detail_value(record, 'headshot_rate_pct', '%')}`\n"
+            f"Shots / head hits: `{_detail_value(record, 'shots')} / "
+            f"{_detail_value(record, 'hits_head')}`"
+        ),
+        inline=True,
+    )
+    embed.add_field(
+        name="Hit breakdown",
+        value=(
+            f"Body: `{_detail_value(record, 'hits_body')}` · "
+            f"Arms/legs: `{_detail_value(record, 'hits_arms_legs')}`\n"
+            f"Hands: `{_detail_value(record, 'hits_hands')}` · "
+            f"Feet: `{_detail_value(record, 'hits_feet')}`\n"
+            f"Distance: `{_detail_value(record, 'dist_0_30')} / "
+            f"{_detail_value(record, 'dist_30_80')} / "
+            f"{_detail_value(record, 'dist_80_120')} / "
+            f"{_detail_value(record, 'dist_120_1000')}`"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Survival and support",
+        value=(
+            f"Survived score: `{_detail_value(record, 'survived_score')}` · "
+            f"Time: `{_detail_value(record, 'survival_time_seconds', ' sec')}`\n"
+            f"Travel: `{_detail_value(record, 'travel_km', ' km')}` · "
+            f"Support: `{_detail_value(record, 'support_score')}`\n"
+            f"Health restored: `{_detail_value(record, 'health_restored')}` · "
+            f"Rescues: `{_detail_value(record, 'rescues')}` · "
+            f"Assists: `{_detail_value(record, 'assists')}`"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Supplies",
+        value=(
+            f"Score: `{_detail_value(record, 'supplies_score')}` · "
+            f"Total: `{_detail_value(record, 'total_supplies')}` · "
+            f"Advanced: `{_detail_value(record, 'advanced_supplies')}`"
+        ),
+        inline=False,
+    )
+    weapons = record.get("weapons") or []
+    embed.add_field(
+        name="Visible weapons",
+        value="\n".join(
+            f"{weapon['weapon_name']} — "
+            f"{_detail_value(weapon, 'time_seconds', ' sec')}"
+            for weapon in weapons
+        )[:1024] or "—",
+        inline=False,
+    )
+    warnings = record.get("warnings") or []
+    if warnings:
+        embed.add_field(
+            name="Validation warnings",
+            value="\n".join(f"⚠️ {warning}" for warning in warnings)[:1024],
+            inline=False,
+        )
+        embed.color = discord.Color.orange()
+    embed.set_footer(text="Review the extracted values before saving.")
+    return embed
+
+
+def _detail_edit_integer(value: str, label: str) -> int | None:
+    value = value.strip()
+    if not value:
+        return None
+    if not value.isdigit():
+        raise ValueError(f"{label} must be a whole number or left blank.")
+    return int(value)
+
+
+class DetailedStatsEditModal(discord.ui.Modal, title="Edit Detailed Statistics"):
+    weapon_name_input = discord.ui.TextInput(
+        label="Weapon name",
+        required=False,
+        max_length=100,
+    )
+    damage_input = discord.ui.TextInput(
+        label="Damage",
+        required=False,
+        max_length=12,
+    )
+    eliminations_input = discord.ui.TextInput(
+        label="Eliminations",
+        required=False,
+        max_length=12,
+    )
+    knock_outs_input = discord.ui.TextInput(
+        label="Knock outs",
+        required=False,
+        max_length=12,
+    )
+    shots_input = discord.ui.TextInput(
+        label="Shots",
+        required=False,
+        max_length=12,
+    )
+
+    def __init__(self, review: "DetailedStatsReviewView"):
+        super().__init__()
+        self.review = review
+        self.weapon_name_input.default = review.record.get("weapon_name") or ""
+        for field, component in (
+            ("damage", self.damage_input),
+            ("eliminations", self.eliminations_input),
+            ("knock_outs", self.knock_outs_input),
+            ("shots", self.shots_input),
+        ):
+            value = review.record.get(field)
+            component.default = "" if value is None else str(value)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not self.review.authorized(interaction):
+            await interaction.response.send_message(
+                "Only the submitter or a server admin can edit this submission.",
+                ephemeral=True,
+            )
+            return
+        try:
+            updates = {
+                "weapon_name": self.weapon_name_input.value.strip() or None,
+                "damage": _detail_edit_integer(self.damage_input.value, "Damage"),
+                "eliminations": _detail_edit_integer(
+                    self.eliminations_input.value,
+                    "Eliminations",
+                ),
+                "knock_outs": _detail_edit_integer(
+                    self.knock_outs_input.value,
+                    "Knock outs",
+                ),
+                "shots": _detail_edit_integer(self.shots_input.value, "Shots"),
+            }
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        self.review.record.update(updates)
+        self.review.record["warnings"] = validate_detailed_stats_record(
+            self.review.record
+        )
+        await interaction.response.edit_message(
+            embed=_build_detailed_stats_embed(self.review.record),
+            view=self.review,
+        )
+
+
+class DetailedStatsReviewView(discord.ui.View):
+    def __init__(self, record: dict):
+        super().__init__(timeout=15 * 60)
+        self.record = record
+
+    def authorized(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild_id != self.record["guild_id"]:
+            return False
+        if interaction.user.id == self.record["uploaded_by"]:
+            return True
+        return bool(
+            getattr(
+                getattr(interaction.user, "guild_permissions", None),
+                "administrator",
+                False,
+            )
+        )
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.authorized(interaction):
+            return True
+        await interaction.response.send_message(
+            "Only the submitter or a server admin can review this submission.",
+            ephemeral=True,
+        )
+        return False
+
+    @discord.ui.button(
+        label="Save",
+        style=discord.ButtonStyle.success,
+        row=0,
+    )
+    async def save(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if self.record.get("saved"):
+            await interaction.response.send_message(
+                "This detailed-stats submission has already been saved.",
+                ephemeral=True,
+            )
+            return
+        try:
+            db.save_player_detail_stat(self.record)
+        except sqlite3.IntegrityError:
+            await interaction.response.send_message(
+                "This image has already been saved for this server.",
+                ephemeral=True,
+            )
+            return
+        self.record["saved"] = True
+        await interaction.response.edit_message(
+            content=f"✅ Detailed statistics saved for **{self.record['player_ign']}**.",
+            embed=None,
+            view=None,
+        )
+
+    @discord.ui.button(
+        label="Edit",
+        style=discord.ButtonStyle.primary,
+        row=0,
+    )
+    async def edit(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        if self.record.get("saved"):
+            await interaction.response.send_message(
+                "This detailed-stats submission has already been saved.",
+                ephemeral=True,
+            )
+            return
+        modal = DetailedStatsEditModal(self)
+        await interaction.response.send_modal(modal)
+
+    @discord.ui.button(
+        label="Cancel",
+        style=discord.ButtonStyle.danger,
+        row=0,
+    )
+    async def cancel(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        await interaction.response.edit_message(
+            content="Detailed-stats submission cancelled. Nothing was saved.",
+            embed=None,
+            view=None,
+        )
+
+
+async def _handle_detailed_stats_screenshot(
+    message: discord.Message,
+    attachment: discord.Attachment,
+    channel_link: dict,
+) -> None:
+    owner_id = int(channel_link["discord_user_id"])
+    is_admin = bool(
+        getattr(
+            getattr(message.author, "guild_permissions", None),
+            "administrator",
+            False,
+        )
+    )
+    if message.author.id != owner_id and not is_admin:
+        await message.channel.send(
+            "Only this channel's linked roster player or a server admin can submit detailed stats."
+        )
+        return
+
+    try:
+        raw_bytes = await attachment.read()
+        image_hash = hash_image(raw_bytes)
+    except Exception as exc:
+        log.error(
+            f"Detailed stats image read failed | guild={message.guild.id} | "
+            f"file={attachment.filename} | error={exc}"
+        )
+        await message.channel.send(
+            "❌ I couldn't read that image. Please try uploading it again."
+        )
+        return
+
+    if db.is_player_detail_duplicate(message.guild.id, image_hash):
+        await message.channel.send(
+            "ℹ️ These detailed statistics have already been saved for this server."
+        )
+        return
+
+    try:
+        parsed = await parse_detailed_stats_vision(raw_bytes)
+    except Exception as exc:
+        log.error(
+            f"Detailed stats parsing failed | guild={message.guild.id} | "
+            f"file={attachment.filename} | error={exc}"
+        )
+        await message.channel.send(
+            "❌ I couldn't read the Detailed Statistics screenshot. Please try again."
+        )
+        return
+
+    if not parsed.get("is_detailed_stats"):
+        await message.channel.send(
+            "⚠️ This doesn't look like the BGMI Detailed Statistics screen "
+            "with the Battle Rating header. Nothing was saved."
+        )
+        return
+
+    record = {
+        **parsed,
+        "guild_id": message.guild.id,
+        "roster_profile_id": channel_link["roster_profile_id"],
+        "player_ign": channel_link["ign"],
+        "player_discord_user_id": owner_id,
+        "image_hash": image_hash,
+        "uploaded_by": message.author.id,
+    }
+    record["warnings"] = validate_detailed_stats_record(record)
+    view = DetailedStatsReviewView(record)
+    await message.channel.send(
+        content=(
+            f"Review detailed stats for <@{owner_id}> "
+            f"(**{channel_link['ign']}**):"
+        ),
+        embed=_build_detailed_stats_embed(record),
+        view=view,
+    )
+
+
 async def _handle_roster_screenshot(
     message: discord.Message,
     attachment: discord.Attachment,
@@ -1007,6 +1384,97 @@ async def cmd_unset_roster_channel(ctx: commands.Context) -> None:
     gs = guild_manager.get(ctx.guild.id)
     gs.remove_roster_channel(ctx.channel.id)
     await ctx.send(f"✅ `#{ctx.channel.name}` removed from roster registration.")
+
+
+@bot.command(name="setplayerchannel")
+@commands.has_permissions(administrator=True)
+@commands.guild_only()
+async def cmd_set_player_channel(
+    ctx: commands.Context,
+    uid: str,
+) -> None:
+    """Link this channel to an approved roster player's detailed stats."""
+    uid = uid.strip()
+    profile = db.get_approved_roster_profile_by_uid(ctx.guild.id, uid)
+    if profile is None:
+        await ctx.send(
+            f"❌ UID `{uid}` is not an approved roster player in this server."
+        )
+        return
+
+    channel_id = ctx.channel.id
+    previous_channel = db.get_player_channel_link(ctx.guild.id, channel_id)
+    previous_player_channel = db.get_player_channel_for_profile(
+        ctx.guild.id,
+        profile["roster_profile_id"],
+    )
+    db.set_player_channel_link(
+        ctx.guild.id,
+        channel_id,
+        profile["roster_profile_id"],
+    )
+
+    changes = []
+    if previous_channel and previous_channel["roster_profile_id"] != profile["roster_profile_id"]:
+        changes.append(
+            f"replaced <@{previous_channel['discord_user_id']}> in this channel"
+        )
+    if previous_player_channel and previous_player_channel["channel_id"] != channel_id:
+        changes.append(
+            f"moved this player's link from <#{previous_player_channel['channel_id']}>"
+        )
+    moved = f" ({'; '.join(changes)})" if changes else ""
+    await ctx.send(
+        f"✅ `#{ctx.channel.name}` is now linked to **{profile['ign']}** "
+        f"(UID `{profile['uid']}`) for Detailed Statistics{moved}."
+    )
+
+
+@bot.command(name="unsetplayerchannel")
+@commands.has_permissions(administrator=True)
+@commands.guild_only()
+async def cmd_unset_player_channel(ctx: commands.Context) -> None:
+    """Remove this channel's detailed-stats player link."""
+    link = db.get_player_channel_link(ctx.guild.id, ctx.channel.id)
+    removed = db.remove_player_channel_link(ctx.guild.id, ctx.channel.id)
+    if removed:
+        await ctx.send(
+            f"✅ Removed the Detailed Statistics link for **{link['ign']}** "
+            f"from `#{ctx.channel.name}`."
+        )
+    else:
+        await ctx.send(f"ℹ️ `#{ctx.channel.name}` has no player channel link.")
+
+
+@bot.command(name="playerchannels")
+@commands.has_permissions(administrator=True)
+@commands.guild_only()
+async def cmd_list_player_channels(ctx: commands.Context) -> None:
+    """List this server's detailed-stats channel links."""
+    links = db.get_player_channel_links(ctx.guild.id)
+    if not links:
+        await ctx.send("No detailed-stats player channels are configured.")
+        return
+    embed = discord.Embed(
+        title="Detailed Statistics Player Channels",
+        color=discord.Color.blurple(),
+    )
+    pages = [links[index:index + 20] for index in range(0, len(links), 20)]
+    for page_index, page in enumerate(pages):
+        page_embed = embed.copy()
+        if len(pages) > 1:
+            page_embed.title += f" ({page_index + 1}/{len(pages)})"
+        for link in page:
+            page_embed.add_field(
+                name=link["ign"],
+                value=(
+                    f"UID: `{link['uid']}`\n"
+                    f"Channel: <#{link['channel_id']}>\n"
+                    f"Player: <@{link['discord_user_id']}>"
+                ),
+                inline=False,
+            )
+        await ctx.send(embed=page_embed)
 
 
 def _match_roster_target(target: str, profiles: list[dict]) -> list[dict]:
@@ -1308,6 +1776,9 @@ async def cmd_help(ctx: commands.Context) -> None:
         "`!unsetregchannel` — Remove this channel from registration\n"
         "`!setrosterchannel`   — Set this channel for profile screenshot registration\n"
         "`!unsetrosterchannel` — Remove this channel from roster registration\n"
+        "`!setplayerchannel <uid>` — Link this channel to a player's detailed stats\n"
+        "`!unsetplayerchannel` — Remove this channel's player link\n"
+        "`!playerchannels` — List detailed-stats player channel links\n"
         "`!removeplayer <target>` — Remove a roster player after confirmation\n"
         "`!showchannels`    — Show configured channels\n"
         "`!clearslots`      — Clear all slots for this server\n"
