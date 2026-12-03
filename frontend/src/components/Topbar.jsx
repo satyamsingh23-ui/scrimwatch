@@ -12,12 +12,17 @@ const META = {
   '/teams':    { title: 'Team Performance',  sub: 'Squad stats, roles & AI analysis' },
   '/roster':   { title: 'Roster',            sub: 'Approved players grouped by team' },
   '/explore':  { title: 'Match Explorer',    sub: 'Search and compare roster matches' },
+  '/players/': { title: 'Player Detailed Stats', sub: 'Detailed performance and analysis' },
   '/settings': { title: 'Settings',          sub: 'Bot configuration & health'   },
 }
 
 export default function Topbar({ status, onRefresh, onMenu, menuOpen }) {
   const { pathname } = useLocation()
-  const page = META[pathname] || { title: 'ScrimWatch', sub: '' }
+  const page = META[pathname] || (
+    pathname.startsWith('/players/')
+      ? META['/players/']
+      : { title: 'ScrimWatch', sub: '' }
+  )
 
   return (
     <header className="app-topbar">

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { Check, Clipboard, Copy, Users } from 'lucide-react'
 import { getRoster } from '../utils/api.js'
 
@@ -30,7 +31,12 @@ function PlayerRow({
     <div className="flex flex-col gap-3 border-b border-[#1e2235] py-3 last:border-0 sm:flex-row sm:items-center">
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="break-all text-sm font-semibold text-white">{player.ign}</span>
+          <Link
+            to={`/players/${encodeURIComponent(player.uid)}`}
+            className="break-all text-sm font-semibold text-white transition hover:text-cyan-200"
+          >
+            {player.ign}
+          </Link>
           <span className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
             isStarter
               ? 'border border-cyan-400/20 bg-cyan-400/10 text-cyan-300'

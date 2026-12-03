@@ -18,6 +18,12 @@ export const getRoster      = (guildId) => api.get('/roster', { params: { guild_
 export const getMatchExplorer = (guildId, params = {}) => api.get('/matches/explore', {
   params: { guild_id: guildId, ...params },
 })
+export const getPlayerDetail = (guildId, uid, days = 'all') => api.get('/players/detail', {
+  params: { guild_id: guildId, uid, days },
+})
+export const getPlayerDetailSummary = guildId => api.get('/players/detail-summary', {
+  params: { guild_id: guildId },
+})
 export const getLogs        = (lines = 150) => api.get(`/logs?lines=${lines}`)
 
 // Stats endpoints

@@ -3,6 +3,7 @@ api/dashboard.py — FastAPI dashboard.
 Existing endpoints UNCHANGED. Stats endpoints added at bottom.
 """
 
+import json
 import os
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +36,144 @@ app.add_middleware(
 
 LOG_PATH = Path("logs/app.log")
 DIST     = Path("frontend/dist")
+DETAIL_HIT_FIELDS = (
+    "hits_head", "hits_body", "hits_arms_legs", "hits_hands", "hits_feet",
+)
+DETAIL_DISTANCE_FIELDS = (
+    "dist_0_30", "dist_30_80", "dist_80_120", "dist_120_1000",
+)
+
+
+def _detail_aggregate(records: list[dict]) -> dict:
+    average_fields = (
+        "battle_rating", "damage", "eliminations", "knock_outs",
+        "support_score", "supplies_score", "survived_score", "travel_km",
+        "survival_time_seconds", "health_restored", "rescues", "assists",
+        "total_supplies", "advanced_supplies",
+    )
+    averages = {}
+    totals = {}
+    for field in average_fields:
+        values = [float(row[field]) for row in records if row.get(field) is not None]
+        totals[field] = sum(values) if values else None
+        averages[field] = (sum(values) / len(values)) if values else None
+        averages[f"{field}_count"] = len(values)
+
+    hit_totals = {
+        field: sum(int(row[field]) for row in records if row.get(field) is not None)
+        for field in DETAIL_HIT_FIELDS
+    }
+    distance_totals = {
+        field: sum(int(row[field]) for row in records if row.get(field) is not None)
+        for field in DETAIL_DISTANCE_FIELDS
+    }
+    complete_records = [
+        row for row in records
+        if row.get("shots") is not None
+        and all(row.get(field) is not None for field in DETAIL_HIT_FIELDS)
+    ]
+    total_hits = sum(
+        sum(int(row[field]) for field in DETAIL_HIT_FIELDS)
+        for row in complete_records
+    )
+    total_shots = sum(int(row["shots"]) for row in complete_records)
+    total_head_hits = sum(int(row["hits_head"]) for row in complete_records)
+
+    def share_rows(values: dict) -> dict:
+        total = sum(values.values())
+        return {
+            field: {
+                "count": value,
+                "share_pct": value * 100 / total if total else None,
+            }
+            for field, value in values.items()
+        }
+
+    weapons: dict[str, dict] = {}
+    for row in records:
+        weapon_name = str(row.get("weapon_name") or "").strip()
+        if not weapon_name:
+            continue
+        weapon = weapons.setdefault(
+            weapon_name,
+            {
+                "weapon_name": weapon_name,
+                "record_count": 0,
+                "total_time_seconds": 0,
+                "_time_count": 0,
+                "_damage": [],
+                "_eliminations": [],
+            },
+        )
+        weapon["record_count"] += 1
+        if row.get("weapon_time_seconds") is not None:
+            weapon["total_time_seconds"] += float(row["weapon_time_seconds"])
+            weapon["_time_count"] += 1
+        for field in ("damage", "eliminations"):
+            if row.get(field) is not None:
+                weapon[f"_{field}"].append(float(row[field]))
+    weapon_totals = []
+    for weapon in weapons.values():
+        weapon["avg_damage"] = (
+            sum(weapon["_damage"]) / len(weapon["_damage"])
+            if weapon["_damage"] else None
+        )
+        weapon["avg_eliminations"] = (
+            sum(weapon["_eliminations"]) / len(weapon["_eliminations"])
+            if weapon["_eliminations"] else None
+        )
+        weapon["time_record_count"] = weapon.pop("_time_count")
+        weapon.pop("_damage")
+        weapon.pop("_eliminations")
+        weapon_totals.append(weapon)
+    weapon_totals.sort(
+        key=lambda weapon: (-weapon["total_time_seconds"], weapon["weapon_name"].casefold())
+    )
+
+    time_series = []
+    for row in reversed(records[:200]):
+        hit_count = (
+            sum(int(row[field]) for field in DETAIL_HIT_FIELDS)
+            if all(row.get(field) is not None for field in DETAIL_HIT_FIELDS)
+            else None
+        )
+        shots = row.get("shots")
+        time_series.append(
+            {
+                "uploaded_at": row.get("uploaded_at"),
+                "damage": row.get("damage"),
+                "accuracy_pct": (
+                    100 * hit_count / int(shots)
+                    if hit_count is not None and shots
+                    else None
+                ),
+                "headshot_rate_pct": (
+                    100 * int(row["hits_head"]) / hit_count
+                    if hit_count and row.get("hits_head") is not None
+                    else None
+                ),
+            }
+        )
+
+    return {
+        "record_count": len(records),
+        "averages": averages,
+        "totals": totals,
+        "weighted": {
+            "shots": total_shots,
+            "hits": total_hits,
+            "head_hits": total_head_hits,
+            "accuracy_pct": 100 * total_hits / total_shots if total_shots else None,
+            "headshot_rate_pct": (
+                100 * total_head_hits / total_hits if total_hits else None
+            ),
+            "complete_record_count": len(complete_records),
+        },
+        "body_part_hits": share_rows(hit_totals),
+        "distance_hits": share_rows(distance_totals),
+        "weapons": weapon_totals,
+        "time_series": time_series,
+    }
 
 
 # ── EXISTING endpoints (UNCHANGED) ────────────────────────────────────
@@ -313,6 +452,104 @@ async def explore_matches(
             ),
         },
     }
+
+
+def _validated_days(days: str) -> int | None:
+    if days.casefold() == "all":
+        return None
+    try:
+        day_count = int(days)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "days must be 1-365 or 'all'")
+    if not 1 <= day_count <= 365:
+        raise HTTPException(400, "days must be 1-365 or 'all'")
+    return day_count
+
+
+@app.get("/players/detail")
+async def get_player_detailed_stats(
+    guild_id: int,
+    uid: str,
+    days: str = "all",
+):
+    if not 1 <= guild_id <= 9_223_372_036_854_775_807:
+        raise HTTPException(400, "guild_id must be a positive 64-bit integer")
+    uid = uid.strip()
+    if not uid.isdigit() or len(uid) > 32:
+        raise HTTPException(400, "uid must contain 1-32 digits")
+    day_count = _validated_days(days)
+    result = db.get_player_detail_records(guild_id, uid, days=day_count)
+    if result is None:
+        raise HTTPException(404, "No approved roster player found for this UID")
+
+    records = result["records"]
+    aggregates = _detail_aggregate(records)
+    record_limit = 500
+    response_records = []
+    for row in records[:record_limit]:
+        record = {key: value for key, value in row.items() if key != "uploaded_by"}
+        if (
+            record.get("shots")
+            and all(record.get(field) is not None for field in DETAIL_HIT_FIELDS)
+        ):
+            record_hits = sum(int(record[field]) for field in DETAIL_HIT_FIELDS)
+            record["accuracy_pct"] = 100 * record_hits / int(record["shots"])
+            record["headshot_rate_pct"] = (
+                100 * int(record["hits_head"]) / record_hits
+                if record_hits
+                else None
+            )
+        else:
+            record["accuracy_pct"] = None
+            record["headshot_rate_pct"] = None
+        response_records.append(record)
+    return {
+        "player": result["player"],
+        "records": response_records,
+        "record_count": len(records),
+        "records_truncated": len(records) > record_limit,
+        "aggregates": aggregates,
+    }
+
+
+@app.get("/players/detail-summary")
+async def get_player_detail_summary(guild_id: int):
+    if not 1 <= guild_id <= 9_223_372_036_854_775_807:
+        raise HTTPException(400, "guild_id must be a positive 64-bit integer")
+    rows = db.get_approved_player_detail_records(guild_id)
+    players: dict[int, dict] = {}
+    grouped_records: dict[int, list[dict]] = {}
+    for row in rows:
+        profile_id = row["roster_profile_id"]
+        if profile_id not in players:
+            players[profile_id] = {
+                "ign": row["ign"],
+                "uid": row["uid"],
+                "role": row["role"],
+            }
+            grouped_records[profile_id] = []
+        if row.get("id") is not None:
+            record = dict(row)
+            try:
+                record["weapons"] = json.loads(record.get("weapons") or "[]")
+            except (TypeError, json.JSONDecodeError):
+                record["weapons"] = []
+            grouped_records[profile_id].append(record)
+
+    result = []
+    for profile_id, player in players.items():
+        records = grouped_records[profile_id]
+        aggregate = _detail_aggregate(records)
+        result.append(
+            {
+                **player,
+                "record_count": aggregate["record_count"],
+                "avg_damage": aggregate["averages"]["damage"],
+                "accuracy_pct": aggregate["weighted"]["accuracy_pct"],
+                "headshot_rate_pct": aggregate["weighted"]["headshot_rate_pct"],
+            }
+        )
+    return {"players": result}
 
 
 # ── AI scouting endpoint (Gemini) ─────────────────────────────────────

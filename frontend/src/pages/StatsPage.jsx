@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useState, useEffect, useRef } from 'react'
-import { getLeaderboard, getRecentStats } from '../utils/api.js'
+import { Link } from 'react-router-dom'
+import { getLeaderboard, getPlayerDetailSummary, getRecentStats } from '../utils/api.js'
 import { fmtDateTime } from '../utils/format.js'
 
 const StatsPlayerCharts = lazy(() => import('../components/StatsPlayerCharts.jsx'))
@@ -235,6 +236,83 @@ function PlayerModal({ player, history, rosterEntry, onClose }) {
   )
 }
 
+function DetailedStatsComparison({
+  players,
+  sortedPlayers,
+  sortBy,
+  sortDirection,
+  onSort,
+}) {
+  return (
+    <section className="overflow-hidden rounded-xl border border-[#1e2235] bg-[#10121e]">
+      <div className="flex flex-wrap items-end justify-between gap-3 p-4 sm:px-5">
+        <div>
+          <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-400">Detailed stats</p>
+          <h2 className="mt-1 text-lg font-bold text-white">Team comparison</h2>
+          <p className="mt-1 text-[11px] text-[#737b9e]">Only approved roster players are included.</p>
+        </div>
+      </div>
+      {players.length === 0 ? (
+        <p className="px-4 pb-5 text-xs text-[#737b9e]">No detailed-stats records yet.</p>
+      ) : (
+        <div className="touch-scroll">
+          <table className="w-full min-w-[720px] border-collapse text-left text-xs">
+            <thead className="border-y border-[#1e2235] bg-[#0b0d17] text-[10px] uppercase tracking-wider text-[#737b9e]">
+              <tr>
+                <th className="px-4 py-3">Player</th>
+                {[
+                  ['avg_damage', 'Avg damage'],
+                  ['accuracy_pct', 'Accuracy'],
+                  ['headshot_rate_pct', 'Headshot rate'],
+                ].map(([key, label]) => (
+                  <th key={key} className="px-4 py-3">
+                    <button
+                      type="button"
+                      onClick={() => onSort(key)}
+                      className={`min-h-10 whitespace-nowrap text-left ${sortBy === key ? 'text-cyan-200' : 'text-[#737b9e]'}`}
+                    >
+                      {label}{sortBy === key ? (sortDirection === 'desc' ? ' ↓' : ' ↑') : ''}
+                    </button>
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {sortedPlayers.map(player => (
+                <tr key={player.uid} className="border-b border-[#1e2235] last:border-0">
+                  <td className="px-4 py-3">
+                    <Link
+                      to={`/players/${encodeURIComponent(player.uid)}`}
+                      className="font-semibold text-white hover:text-cyan-200"
+                    >
+                      {player.ign}
+                    </Link>
+                    <p className="mt-1 font-mono text-[10px] text-[#737b9e]">
+                      UID {player.uid} · {player.record_count} records
+                    </p>
+                  </td>
+                  {[
+                    player.avg_damage,
+                    player.accuracy_pct,
+                    player.headshot_rate_pct,
+                  ].map((value, index) => (
+                    <td key={index} className="px-4 py-3 font-mono text-[#c8cde8]">
+                      {value == null ? '—' : `${Number(value).toFixed(index ? 1 : 0)}${index ? '%' : ''}`}
+                      <span className="ml-2 whitespace-nowrap text-[10px] text-[#737b9e]">
+                        ({player.record_count} rec)
+                      </span>
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  )
+}
+
 // ── Main Page ─────────────────────────────────────────────────────────────
 export default function StatsPage() {
   const [guildId,     setGuildId]     = useState(() => safeGet(GUILD_KEY))
@@ -252,6 +330,9 @@ export default function StatsPage() {
   const [modal,       setModal]       = useState(null)   // selected player row
   const [aliases,     setAliases]     = useState(() => safeJSON(aliasesKey(safeGet(GUILD_KEY)), {}))
   const [fuzzyQ,      setFuzzyQ]      = useState([])
+  const [detailCompare, setDetailCompare] = useState([])
+  const [compareSort, setCompareSort] = useState('avg_damage')
+  const [compareSortDirection, setCompareSortDirection] = useState('desc')
 
   const fetchData = useCallback(async (gid, d, showAll = false) => {
     if (!gid) return
@@ -277,6 +358,23 @@ export default function StatsPage() {
     const t = setInterval(() => fetchData(guildId, days, showAllPlayers), 15000)
     return () => clearInterval(t)
   }, [guildId, days, showAllPlayers, fetchData])
+
+  useEffect(() => {
+    let active = true
+    if (!guildId) {
+      setDetailCompare([])
+      return () => { active = false }
+    }
+    getPlayerDetailSummary(guildId)
+      .then(response => {
+        if (active) setDetailCompare(response.data?.players || [])
+      })
+      .catch(error => {
+        console.error('Detailed player comparison fetch failed:', error)
+        if (active) setDetailCompare([])
+      })
+    return () => { active = false }
+  }, [guildId])
 
   // Load aliases from localStorage (shared with TeamPerformancePage)
   useEffect(() => {
@@ -420,6 +518,21 @@ export default function StatsPage() {
     .slice(0, 3)
   const maxKd = Math.max(...playerCards.map(player => player._kd), 0)
   const maxDamage = Math.max(...playerCards.map(player => Number(player.avg_damage) || 0), 0)
+  const sortedDetailCompare = [...detailCompare].sort(
+    (a, b) => {
+      const direction = compareSortDirection === 'desc' ? -1 : 1
+      return direction * ((Number(a[compareSort]) || 0) - (Number(b[compareSort]) || 0))
+        || a.ign.localeCompare(b.ign)
+    },
+  )
+  function sortDetailCompare(key) {
+    if (compareSort === key) {
+      setCompareSortDirection(value => value === 'desc' ? 'asc' : 'desc')
+    } else {
+      setCompareSort(key)
+      setCompareSortDirection('desc')
+    }
+  }
   const modalPlayer = modal
     ? playerCards.find(player => player.player_name === modal.player_name) || modal
     : null
@@ -568,9 +681,18 @@ export default function StatsPage() {
           {/* ── LEADERBOARD TAB ── */}
           {tab === 'leaderboard' && (
             filteredLb.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[#29304a] bg-[#10121e] px-4 py-12 text-center">
-                <p className="text-sm font-semibold text-[#c8cde8]">No stats yet. Check that the correct Server ID is set.</p>
-                <p className="mt-1 text-xs text-[#68708f]">Stats appear after BGMI screenshots are shared in the configured Discord channel.</p>
+              <div className="space-y-4">
+                <div className="rounded-xl border border-dashed border-[#29304a] bg-[#10121e] px-4 py-12 text-center">
+                  <p className="text-sm font-semibold text-[#c8cde8]">No stats yet. Check that the correct Server ID is set.</p>
+                  <p className="mt-1 text-xs text-[#68708f]">Stats appear after BGMI screenshots are shared in the configured Discord channel.</p>
+                </div>
+                <DetailedStatsComparison
+                  players={detailCompare}
+                  sortedPlayers={sortedDetailCompare}
+                  sortBy={compareSort}
+                  sortDirection={compareSortDirection}
+                  onSort={sortDetailCompare}
+                />
               </div>
             ) : (
               <div className="space-y-5">
@@ -626,12 +748,15 @@ export default function StatsPage() {
                       const damage = Number(player.avg_damage) || 0
                       const damagePercent = maxDamage ? Math.min((damage / maxDamage) * 100, 100) : 0
                       return (
-                        <button
+                        <article
                           key={player.player_name}
-                          type="button"
-                          onClick={() => setModal(player)}
-                          className="rounded-xl border border-[#1e2235] bg-[#10121e] p-4 text-left transition hover:border-cyan-400/35 hover:bg-[#121625] focus:outline-none focus:ring-2 focus:ring-cyan-400/30"
+                          className="min-w-0 overflow-hidden rounded-xl border border-[#1e2235] bg-[#10121e] transition hover:border-cyan-400/35 hover:bg-[#121625]"
                         >
+                          <button
+                            type="button"
+                            onClick={() => setModal(player)}
+                            className="block w-full p-4 text-left focus:outline-none focus:ring-2 focus:ring-inset focus:ring-cyan-400/30"
+                          >
                           <div className="flex items-start gap-3">
                             <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-cyan-300/20 bg-cyan-400/[0.08] font-bold text-cyan-200">
                               {player.player_name.split(/[\s_-]/).filter(Boolean).slice(0, 2).map(part => part[0]?.toUpperCase()).join('') || '?'}
@@ -691,11 +816,27 @@ export default function StatsPage() {
                               </div>
                             </div>
                           </div>
-                        </button>
+                          </button>
+                          {player._roster?.uid && (
+                            <Link
+                              to={`/players/${encodeURIComponent(player._roster.uid)}`}
+                              className="block border-t border-[#1e2235] px-4 py-3 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-400/[0.05]"
+                            >
+                              View detailed stats <span aria-hidden="true">→</span>
+                            </Link>
+                          )}
+                        </article>
                       )
                     })}
                   </div>
                 </section>
+                <DetailedStatsComparison
+                  players={detailCompare}
+                  sortedPlayers={sortedDetailCompare}
+                  sortBy={compareSort}
+                  sortDirection={compareSortDirection}
+                  onSort={sortDetailCompare}
+                />
               </div>
             )
           )}

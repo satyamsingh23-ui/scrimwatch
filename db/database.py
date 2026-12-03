@@ -593,6 +593,87 @@ class Database:
         self._db.commit()
         return cursor.lastrowid
 
+    def get_player_detail_records(
+        self,
+        guild_id: int,
+        uid: str,
+        days: int | None = None,
+    ) -> dict | None:
+        since = (
+            (datetime.utcnow() - timedelta(days=days)).isoformat()
+            if days is not None
+            else None
+        )
+        profile = self._db.execute(
+            """
+            SELECT id AS roster_profile_id, approved_ign AS ign,
+                   approved_uid AS uid, approved_role AS role
+            FROM roster_profiles
+            WHERE guild_id=? AND approved_uid=?
+            """,
+            (guild_id, uid),
+        ).fetchone()
+        if profile is None:
+            return None
+
+        rows = self._db.execute(
+            """
+            SELECT id, image_hash, uploaded_at, uploaded_by,
+                   battle_rating, weapon_name, weapon_time_seconds,
+                   damage, eliminations, knock_outs, accuracy_pct,
+                   headshot_rate_pct, shots, hits_head, hits_body,
+                   hits_arms_legs, hits_hands, hits_feet, dist_0_30,
+                   dist_30_80, dist_80_120, dist_120_1000, survived_score,
+                   travel_km, survival_time_seconds, support_score,
+                   health_restored, rescues, assists, supplies_score,
+                   total_supplies, advanced_supplies, weapons
+            FROM player_detail_stats
+            WHERE guild_id=? AND roster_profile_id=?
+              AND (? IS NULL OR datetime(uploaded_at) >= datetime(?))
+            ORDER BY datetime(uploaded_at) DESC, id DESC
+            """,
+            (guild_id, profile["roster_profile_id"], since, since),
+        ).fetchall()
+        records = []
+        for row in rows:
+            record = dict(row)
+            try:
+                record["weapons"] = json.loads(record.get("weapons") or "[]")
+            except (TypeError, json.JSONDecodeError):
+                record["weapons"] = []
+            records.append(record)
+        return {"player": dict(profile), "records": records}
+
+    def get_approved_player_detail_records(self, guild_id: int) -> list[dict]:
+        rows = self._db.execute(
+            """
+            SELECT roster.id AS roster_profile_id,
+                   roster.approved_ign AS ign,
+                   roster.approved_uid AS uid,
+                   roster.approved_role AS role,
+                   stats.id, stats.image_hash, stats.uploaded_at, stats.uploaded_by,
+                   stats.battle_rating, stats.weapon_name, stats.weapon_time_seconds,
+                   stats.damage, stats.eliminations, stats.knock_outs,
+                   stats.accuracy_pct, stats.headshot_rate_pct, stats.shots,
+                   stats.hits_head, stats.hits_body, stats.hits_arms_legs,
+                   stats.hits_hands, stats.hits_feet, stats.dist_0_30,
+                   stats.dist_30_80, stats.dist_80_120, stats.dist_120_1000,
+                   stats.survived_score, stats.travel_km,
+                   stats.survival_time_seconds, stats.support_score,
+                   stats.health_restored, stats.rescues, stats.assists,
+                   stats.supplies_score, stats.total_supplies,
+                   stats.advanced_supplies, stats.weapons
+            FROM roster_profiles AS roster
+            LEFT JOIN player_detail_stats AS stats
+              ON stats.guild_id=roster.guild_id
+             AND stats.roster_profile_id=roster.id
+            WHERE roster.guild_id=? AND roster.approved_uid IS NOT NULL
+            ORDER BY upper(roster.approved_ign), datetime(stats.uploaded_at) DESC
+            """,
+            (guild_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     def submit_roster_profile(
         self,
         *,
